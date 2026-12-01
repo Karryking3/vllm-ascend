@@ -71,6 +71,7 @@ def _make_runner(*args, **kwargs):
     runner.prompt_logprobs_worker = None
     runner.execute_model_state = None
     runner.dcp_size = 1
+    runner.block_tables = SimpleNamespace(host_block_rows=None)
     runner.pcp_manager = None
     runner.use_pp = False
     runner.is_last_pp_rank = False
@@ -287,6 +288,28 @@ def test_flashmla_target_graph_gate_preserves_batch_semantics(group_specs, expec
     assert uniform == (None if target_prefill else upstream_uniform)
     if not expected_target_flashmla:
         assert gathered is batch_state
+
+
+@pytest.mark.parametrize("pcp", [False, True])
+@pytest.mark.parametrize("has_prefill", [False, True])
+def test_separate_prefill_keeps_cached_prompt_tail_out_of_decode_graph(pcp, has_prefill):
+    runner = _make_runner()
+    runner._target_uses_flashmla = False
+    runner.model_state.requires_separate_prefill = True
+    state = _make_batch_state([127 if has_prefill else 128, 128], [1, 1], [128, 128])
+    runner.pcp_manager = Mock() if pcp else None
+    if pcp:
+        runner.pcp_manager.prepare_pcp_batch_req_state.return_value = state
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, 1)):
+        gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(), False)
+    assert gathered.has_prefill == has_prefill
+    if has_prefill:
+        assert uniform is None and not gathered.decode_graph_eligible
+        assert gathered.prefill_runs_as_decode_np is None
+    else:
+        assert uniform == 1 and gathered is state
+    if pcp:
+        runner.pcp_manager.set_dispatch_batch_req_state.assert_called_once_with(gathered)
 
 
 @pytest.mark.parametrize("uses_flashmla", [False, True])

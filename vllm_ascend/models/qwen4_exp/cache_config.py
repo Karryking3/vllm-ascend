@@ -6,7 +6,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import groupby
-from typing import Final
+from typing import ClassVar, Final
 
 import regex as re
 import torch
@@ -45,9 +45,22 @@ HIDDEN: Final = "hidden"
 
 
 @dataclass(frozen=True)
-class QSAMXFP8Spec(FullAttentionSpec):
-    """QSA FP8 payload with separately budgeted contiguous E8M0 scales."""
+class QSAMXSpec(FullAttentionSpec):
+    """QSA payload with logical head dimensions and separate E8M0 scale pages."""
 
+    values_per_byte: ClassVar[int] = 1
+
+
+@dataclass(frozen=True)
+class QSAMXFP8Spec(QSAMXSpec):
+    """One E4M3 value per payload byte."""
+
+
+@dataclass(frozen=True)
+class QSAMXFP4Spec(QSAMXSpec):
+    """Two packed E2M1 values per payload byte."""
+
+    values_per_byte: ClassVar[int] = 2
 
 
 @dataclass(frozen=True)
@@ -104,6 +117,8 @@ class Qwen4KVCacheLayout:
 
     def region_name_for_owner(self, layer_name: str) -> str:
         owner = self.owner(layer_name)
+        if isinstance(owner.spec, QSAMXFP4Spec):
+            return "qsa_key"
         return {
             QSA_MAIN: "r0",
             QSA_RAW: "r4",
@@ -166,12 +181,13 @@ def _state_bytes(spec: MambaSpec, index: int) -> int:
     return math.prod(spec.shapes[index]) * get_dtype_size(spec.dtypes[index])
 
 
-def _qsa_main_page_bytes(spec: FullAttentionSpec) -> tuple[int, int]:
+def _qsa_main_page_bytes(spec: FullAttentionSpec, tokens: int | None = None) -> tuple[int, int]:
     dtype_size = get_dtype_size(spec.dtype)
-    tokens_heads = spec.block_size * spec.num_kv_heads
+    tokens_heads = (spec.block_size if tokens is None else tokens) * spec.num_kv_heads
+    packing = spec.values_per_byte if isinstance(spec, QSAMXSpec) else 1
     return (
-        tokens_heads * spec.head_size * dtype_size,
-        tokens_heads * spec.head_size_v * dtype_size,
+        tokens_heads * (spec.head_size // packing) * dtype_size,
+        tokens_heads * (spec.head_size_v // packing) * dtype_size,
     )
 
 
@@ -250,8 +266,12 @@ def build_qwen4_kv_cache_layout(
     conv_bytes = max(_state_bytes(spec, 0) for spec in gdn_specs)
     for layer_name, spec in role_members[QSA_MAIN]:
         assert isinstance(spec, FullAttentionSpec)
-        kv_token_bytes = spec.num_kv_heads * (spec.head_size + spec.head_size_v) * get_dtype_size(spec.dtype)
-        minimum_block_size = round_up((max_ssm_bytes + kv_token_bytes - 1) // kv_token_bytes, 128)
+        # Packed C4 pages can be smaller than a GDN state. The planner below
+        # allocates that state separately when its bytes do not fit a payload page.
+        kv_token_bytes = sum(_qsa_main_page_bytes(spec, 1))
+        minimum_block_size = (
+            128 if isinstance(spec, QSAMXFP4Spec) else round_up(cdiv(max_ssm_bytes, kv_token_bytes), 128)
+        )
         if spec.block_size < minimum_block_size or spec.block_size % 128:
             raise ValueError(
                 f"{layer_name} block_size={spec.block_size} violates packed K/V-SSM alignment: "
@@ -286,11 +306,7 @@ def build_qwen4_kv_cache_layout(
     # Independent scheduler groups own disjoint block IDs. QSA uses the
     # whole page; GDN interprets the same bytes as adjacent conv and SSM.
     subpage_alignment = math.lcm(
-        *(
-            2 * 128 * spec.num_kv_heads * size * get_dtype_size(spec.dtype)
-            for _, spec in role_members[QSA_MAIN]
-            for size in (spec.head_size, spec.head_size_v)
-        )
+        *(2 * page_bytes for _, spec in role_members[QSA_MAIN] for page_bytes in _qsa_main_page_bytes(spec, 128))
     )
     state_stride = round_up(max(conv_bytes + max_ssm_bytes, *(k + v for k, v in main_pages)), subpage_alignment)
     regions = [
@@ -299,7 +315,30 @@ def build_qwen4_kv_cache_layout(
         SlabRegion("r2", conv_bytes, max_ssm_bytes, num_blocks, state_stride),
     ]
     cursor = state_stride * num_blocks
-    mx_specs = [spec for _, spec in role_members[QSA_MAIN] if isinstance(spec, QSAMXFP8Spec)]
+    mx_specs = [spec for _, spec in role_members[QSA_MAIN] if isinstance(spec, QSAMXSpec)]
+    c4_pages = [_qsa_main_page_bytes(spec) for spec in mx_specs if isinstance(spec, QSAMXFP4Spec)]
+    shared_dense = len(c4_pages) == len(main_pages) and len(set(c4_pages)) == 1
+    if c4_pages:
+        # Aliasing by manager block ID is safe only with matching pitches in
+        # every slot. C8 and BF16 use the interleaved page bank.
+        if shared_dense:
+            regions = []
+            cursor = 0
+        for index, (pool, state, state_bytes) in enumerate(
+            (("qsa_key", "r1", conv_bytes), ("qsa_value", "r2", max_ssm_bytes))
+        ):
+            page_bytes = max(pair[index] for pair in c4_pages)
+            cursor = round_up(cursor, alignment)
+            regions.append(SlabRegion(pool, cursor, page_bytes, num_blocks))
+            pool_offset = cursor
+            cursor += page_bytes * num_blocks
+            if shared_dense:
+                if state_bytes <= page_bytes:
+                    regions.append(SlabRegion(state, pool_offset, state_bytes, num_blocks, page_bytes))
+                else:
+                    cursor = round_up(cursor, alignment)
+                    regions.append(SlabRegion(state, cursor, state_bytes, num_blocks))
+                    cursor += state_bytes * num_blocks
     for name, page_size in {
         "r4": max(_real_page_size_bytes(spec) for _, spec in role_members[QSA_RAW]),
         "r5": max(_real_page_size_bytes(spec) for _, spec in role_members[QSA_COMPRESSED]),
@@ -351,7 +390,8 @@ def build_qwen4_kv_cache_layout(
         num_blocks=num_blocks,
     )
 
-    assert layout.region("r2").offset + max_ssm_bytes <= state_stride
+    if not shared_dense:
+        assert layout.region("r2").offset + max_ssm_bytes <= state_stride
     assert layout.region("r5").offset >= layout.region("r4").end
     for region in layout.regions:
         assert region.offset % alignment == 0
@@ -363,7 +403,7 @@ def build_qwen4_kv_cache_layout(
         dtypes = owner.spec.dtypes if isinstance(owner.spec, MambaSpec) else (owner.spec.dtype,)
         assert all(region.offset % get_dtype_size(dtype) == 0 for dtype in dtypes)
     for _, spec in role_members[QSA_MAIN]:
-        if isinstance(spec, QSAMXFP8Spec):
+        if isinstance(spec, QSAMXSpec):
             continue
         assert isinstance(spec, FullAttentionSpec)
         assert sum(_qsa_main_page_bytes(spec)) <= layout.region("r0").page_size_bytes
@@ -755,19 +795,34 @@ def get_qwen4_exp_kv_cache_config(
 
 def make_qsa_mxfp_views(raw_slab, kv_cache_spec, qwen4_cache_layout, slot_offset, num_blocks, kernel_block_size):
     pages = num_blocks * kv_cache_spec.block_size // kernel_block_size
-    region = qwen4_cache_layout.region("r0")
-    payload = make_qsa_kernel_page_cache(
-        raw_slab,
-        dtype=kv_cache_spec.dtype,
-        num_blocks=num_blocks,
-        manager_block_size=kv_cache_spec.block_size,
-        kernel_block_size=kernel_block_size,
-        num_kv_heads=kv_cache_spec.num_kv_heads,
-        head_size=kv_cache_spec.head_size,
-        head_size_v=kv_cache_spec.head_size_v,
-        storage_offset=slot_offset + region.offset,
-        block_stride=region.block_stride,
-    )
+    if isinstance(kv_cache_spec, QSAMXFP4Spec):
+        payload = tuple(
+            make_slab_view(
+                raw_slab,
+                dtype=kv_cache_spec.dtype,
+                num_blocks=pages,
+                item_shape=(kernel_block_size, kv_cache_spec.num_kv_heads, width // kv_cache_spec.values_per_byte),
+                storage_offset=slot_offset + qwen4_cache_layout.region(name).offset,
+            )
+            for name, width in (
+                ("qsa_key", kv_cache_spec.head_size),
+                ("qsa_value", kv_cache_spec.head_size_v),
+            )
+        )
+    else:
+        region = qwen4_cache_layout.region("r0")
+        payload = make_qsa_kernel_page_cache(
+            raw_slab,
+            dtype=kv_cache_spec.dtype,
+            num_blocks=num_blocks,
+            manager_block_size=kv_cache_spec.block_size,
+            kernel_block_size=kernel_block_size,
+            num_kv_heads=kv_cache_spec.num_kv_heads,
+            head_size=kv_cache_spec.head_size,
+            head_size_v=kv_cache_spec.head_size_v,
+            storage_offset=slot_offset + region.offset,
+            block_stride=region.block_stride,
+        )
     scale_views = []
     for name, shape in (
         (
@@ -790,24 +845,35 @@ def make_qsa_mxfp_views(raw_slab, kv_cache_spec, qwen4_cache_layout, slot_offset
 
 
 def make_qsa_indexer_views(raw_slab, kv_cache_spec, num_view_blocks, storage_block_size, base_offset):
-    if kv_cache_spec.num_kv_heads != 1 or kv_cache_spec.head_size != 132:
-        raise ValueError("FP8 QSA indexer requires a single 128-channel key and FP32 scale")
-    key_bytes = storage_block_size * 128
-    scale_bytes = storage_block_size * 4
+    from .qsa_quantization import INDEXER_HEAD_DIM, INDEXER_MXFP4_PACKET_BYTES
+
+    if kv_cache_spec.num_kv_heads != 1:
+        raise ValueError("Quantized QSA indexer requires a single key head")
+    width = kv_cache_spec.head_size
+    if width == INDEXER_MXFP4_PACKET_BYTES:
+        key_width, key_dtype = INDEXER_HEAD_DIM // 2, torch.uint8
+        scale_shape, scale_dtype = (INDEXER_HEAD_DIM // 64, 2), torch.float8_e8m0fnu
+    elif width == INDEXER_HEAD_DIM + get_dtype_size(torch.float32):
+        key_width, key_dtype = INDEXER_HEAD_DIM, torch.float8_e4m3fn
+        scale_shape, scale_dtype = (1,), torch.float32
+    else:
+        raise ValueError(f"Unsupported quantized QSA indexer packet width {width}")
+    key_bytes = storage_block_size * key_width
+    scale_bytes = storage_block_size * math.prod(scale_shape) * get_dtype_size(scale_dtype)
     return (
         make_slab_view(
             raw_slab,
-            dtype=torch.float8_e4m3fn,
+            dtype=key_dtype,
             num_blocks=num_view_blocks,
-            item_shape=(storage_block_size, 1, 128),
+            item_shape=(storage_block_size, 1, key_width),
             storage_offset=base_offset,
             block_stride=key_bytes,
         ),
         make_slab_view(
             raw_slab,
-            dtype=torch.float32,
+            dtype=scale_dtype,
             num_blocks=num_view_blocks,
-            item_shape=(storage_block_size, 1, 1),
+            item_shape=(storage_block_size, 1, *scale_shape),
             storage_offset=base_offset + num_view_blocks * key_bytes,
             block_stride=scale_bytes,
         ),

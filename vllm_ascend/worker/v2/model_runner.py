@@ -69,8 +69,8 @@ from vllm_ascend.ascend_forward_context import (
     set_mc2_tokens_capacity,
 )
 from vllm_ascend.attention.attention_c8_mxfp import (
-    static_v_scale_entry,
     fill_mxfp_v_scale_cache,
+    static_v_scale_entry,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
@@ -541,7 +541,8 @@ class NPUModelRunner(GPUModelRunner):
             ) + 1
             metadata_groups = [*self.attn_groups, *getattr(self.speculator, "attn_groups", [])]
             host_groups = tuple(
-                i for i, groups in enumerate(self.attn_groups)
+                i
+                for i, groups in enumerate(self.attn_groups)
                 if any(
                     wants_rows(group.kernel_block_size)
                     for group in groups
@@ -939,6 +940,15 @@ class NPUModelRunner(GPUModelRunner):
                     max_query_len,
                     batch_state.decode_graph_eligible,
                 )
+        if (
+            batch_state is not None
+            and getattr(self.model_state, "requires_separate_prefill", False) is True
+            and batch_state.has_prefill
+        ):
+            # Keep the original scheduler phase if the backend needs a separate
+            # prefill operator even for a cached prompt's last token.
+            batch_state = batch_state._replace(prefill_runs_as_decode_np=None, decode_graph_eligible=False)
+            uniform_token_count = None
         if self._target_uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)

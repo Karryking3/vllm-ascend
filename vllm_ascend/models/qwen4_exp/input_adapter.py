@@ -15,9 +15,10 @@ from typing import Any
 
 import torch
 
-from vllm_ascend.ops.gbsa import GBSAQuantMode, generic_block_sparse_attention_metadata
+from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
 
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE
+from .qsa_quantization import gbsa_metadata_mode, indexer_metadata_field, indexer_quant_mode
 
 
 def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[object, ...]:
@@ -285,8 +286,10 @@ class Qwen4ExpPreparedInputAdapter:
         if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO:
             raise ValueError("QSA prepared metadata requires compression ratio 4")
         compressed_cache = layer.indexer.compressed_key_cache
-        quantized = getattr(compressed_cache, "dtype", None) == torch.uint8
-        field = "qsa_quant_lightning_v2_metadata" if quantized else "qsa_lightning_v2_metadata"
+        mode = indexer_quant_mode(
+            getattr(compressed_cache, "dtype", None), getattr(compressed_cache, "head_size", head_dim + 4)
+        )
+        field = indexer_metadata_field(mode)
         signature = (
             field,
             int(layer.indexer.index_n_heads),
@@ -315,9 +318,9 @@ class Qwen4ExpPreparedInputAdapter:
             cmp_ratio=GBSA_COMPRESS_RATIO,
         )
         ops = torch.ops.cann_ops_transformer
-        metadata_op = ops.quant_lightning_indexer_metadata if quantized else ops.lightning_indexer_metadata
-        if quantized:
-            common["quant_mode"] = 1
+        metadata_op = ops.quant_lightning_indexer_metadata if mode else ops.lightning_indexer_metadata
+        if mode:
+            common["quant_mode"] = mode
         generated = metadata_op(
             layer.indexer.index_n_heads,
             1,
@@ -349,8 +352,9 @@ class Qwen4ExpPreparedInputAdapter:
         positions = raw.logical_positions[:rows]
         max_groups = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         num_kv_heads = int(layer.num_kv_heads)
-        mx = getattr(layer, "kv_cache_dtype", None) == "mxfp8"
-        field = "qsa_mxfp8_gbsa_metadata" if mx else "qsa_gbsa_metadata"
+        cache_dtype = getattr(layer, "kv_cache_dtype", None)
+        field, mode = gbsa_metadata_mode(cache_dtype)
+        explicit_residuals = cache_dtype == "mxfp4"
         graph_offsets = getattr(main, "qsa_graph_query_offsets", None)
         graph_cu_q: torch.Tensor | None = None
         if graph_offsets is not None:
@@ -373,7 +377,7 @@ class Qwen4ExpPreparedInputAdapter:
             main.qsa_request_cu_q = None
         cu_q: torch.Tensor | None = getattr(main, "qsa_request_cu_q", None)
         request_layout = cu_q is not None
-        if mx and getattr(layer.indexer, "skip_topk", False):
+        if cache_dtype == "mxfp8" and getattr(layer.indexer, "skip_topk", False):
             # The saved LI-v2 selection determines the draft step's schedule.
             # Populate persistent offsets before leaving the prepared path.
             if graph_cu_q is not None and graph_offsets is not None:
@@ -415,8 +419,8 @@ class Qwen4ExpPreparedInputAdapter:
             positions.add(1).clamp_min(0),
             raw.seq_lens[token_to_req.to(torch.int64)],
         ).to(torch.int32)
-        counts = visible.floor_divide(GBSA_COMPRESS_RATIO)
-        counts = counts.clamp_max(max_groups)
+        full_group_boundary = visible + (GBSA_COMPRESS_RATIO - 1) if explicit_residuals else visible
+        counts = full_group_boundary.floor_divide(GBSA_COMPRESS_RATIO).clamp_max(max_groups)
         sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
         # Metadata generation consumes the GBSA geometry and counts.  Selected
         # indices are produced later by LI and passed to the attention operator.
@@ -432,7 +436,11 @@ class Qwen4ExpPreparedInputAdapter:
             kv_lengths = raw.seq_lens
         # FULL graph slots can reserve more queries than a padded request has KV.
         # Keep storage offsets for indexing and pass the usable causal span separately.
-        used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths) if mx and request_layout else None
+        used_q = (
+            torch.minimum(cu_q.diff().to(torch.int32), kv_lengths)
+            if cache_dtype == "mxfp8" and request_layout
+            else None
+        )
         common = dict(
             seqused_q=used_q,
             cu_seqlens_q=cu_q,
@@ -441,9 +449,9 @@ class Qwen4ExpPreparedInputAdapter:
             layout_kv="PA_BBND",
             layout_sparse_pattern=4,
             mask_mode=1,
-            quant_mode=GBSAQuantMode.MXFP8 if mx else 0,
+            quant_mode=mode,
             softmax_precision=0,
-            residual_block_mode=1,
+            residual_block_mode=0 if explicit_residuals else 1,
             is_consistent_topk=False,
         )
         generated = generic_block_sparse_attention_metadata(

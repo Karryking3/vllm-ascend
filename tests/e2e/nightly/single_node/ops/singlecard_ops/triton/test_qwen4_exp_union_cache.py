@@ -76,7 +76,11 @@ def _layer_cache(num_pages, dim, slots, generator):
     channel_scale = torch.exp2(channel_bytes.float() - 127)
     packed_v = (value.float() / channel_scale).to(torch.float8_e4m3fn)
     v_scales = channel_bytes.repeat_interleave(2).expand(num_pages, 2, 1, dim * 2).contiguous()
-    cache = packed_k, packed_v.npu(), k_scales, v_scales.npu()
+    # C8 uses interleaved K/V pages with a physical stride larger than one payload.
+    payload = torch.empty((num_pages, 2, 128, 1, dim), dtype=torch.uint8, device=packed_k.device)
+    payload[:, 0].copy_(packed_k.view(torch.uint8))
+    payload[:, 1].copy_(packed_v.view(torch.uint8).npu())
+    cache = payload[:, 0].view(torch.float8_e4m3fn), payload[:, 1].view(torch.float8_e4m3fn), k_scales, v_scales.npu()
 
     # Decode the full physical pool independently. Preserve original BF16 values for
     # rows written by this chunk, including the partial page shared with history.
@@ -169,13 +173,15 @@ def test_host_union_pages_match_upstream_block_table():
     tables.append_block_ids(0, ([4],), False)
     tables.append_block_ids(1, ([5],), True)
     tables.apply_staged_writes()
-    manager, = tables.gather_block_tables(torch.tensor([1, 0], device=device, dtype=torch.int32), 2)
+    (manager,) = tables.gather_block_tables(torch.tensor([1, 0], device=device, dtype=torch.int32), 2)
     group = SimpleNamespace(
-        kernel_block_size=128, kv_cache_spec=SimpleNamespace(block_size=256),
-        kernel_block_stride=4, kernel_block_offsets=torch.arange(2, device=device, dtype=torch.int32),
+        kernel_block_size=128,
+        kv_cache_spec=SimpleNamespace(block_size=256),
+        kernel_block_stride=4,
+        kernel_block_offsets=torch.arange(2, device=device, dtype=torch.int32),
         kernel_block_table=torch.empty((1, 2, 4), device=device, dtype=torch.int32),
     )
     mapped = AttentionGroup.map_to_kernel_block_table(group, manager)
     for row, (slot, length) in enumerate(((1, 128), (0, 384))):
         pages = collect_union_pages([tables.host_block_rows[slot][0]], [length], 256, 4)
-        assert pages.tolist() == sorted(mapped[row, :length // 128].tolist())
+        assert pages.tolist() == sorted(mapped[row, : length // 128].tolist())
