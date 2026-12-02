@@ -432,9 +432,22 @@ class Qwen4ExpPreparedInputAdapter:
             max_seqlen_kv=int(main.block_table.shape[1] * GBSA_PAGE_SIZE),
             **common,
         )
-        main.qsa_gbsa_metadata = (
-            generated if request_layout and graph_cu_q is None else self._persistent_metadata(signature, generated)
-        )
+        if full_graph:
+            # Capture and padded replay share a fixed graph geometry even when
+            # live `requests` or input tensor storage pointers differ.
+            buffer_key = (
+                "gbsa",
+                max_query_len if graph_cu_q is None else None,
+                int(layer.num_heads),
+                num_kv_heads,
+                int(layer.head_dim),
+                max_groups,
+                rows,
+                int(main.block_table.shape[1]),
+            )
+            main.qsa_gbsa_metadata = self._persistent_metadata(buffer_key, generated)
+        else:
+            main.qsa_gbsa_metadata = generated
         prepared_this_step[signature] = main.qsa_gbsa_metadata
 
 
