@@ -547,3 +547,91 @@ def test_graph_query_offsets_slice_oversized_buffer_and_register_mtp(monkeypatch
     assert main.qsa_request_cu_q.data_ptr() == cu_q_ptr
     torch.testing.assert_close(main.qsa_request_cu_q, torch.tensor([0, 1, 2], dtype=torch.int64))
     torch.testing.assert_close(seq_lens, torch.tensor([8, 0], dtype=torch.int32))
+
+
+def test_full_graph_gbsa_reuses_persistent_buffer_across_input_storage_changes(monkeypatch):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = adapter_cls(_Model(layer))
+    block_table = torch.zeros((2, 8), dtype=torch.int32)
+    offsets_a = torch.tensor([0, 2, 4], dtype=torch.int32)
+    raw_a = SimpleNamespace(
+        token_to_req=torch.tensor([0, 0, 1, 1], dtype=torch.int32),
+        logical_positions=torch.tensor([6, 7, 10, 11], dtype=torch.int32),
+        seq_lens=torch.tensor([8, 12], dtype=torch.int32),
+    )
+    main_a = SimpleNamespace(
+        num_actual_tokens=4,
+        max_query_len=2,
+        block_table=block_table,
+        qsa_request_plan=None,
+        qsa_graph_query_offsets=offsets_a,
+    )
+    adapter._prepare_gbsa(layer, main_a, raw_a, full_graph=True, prepared_this_step={})
+    captured_ptr = main_a.qsa_gbsa_metadata.data_ptr()
+
+    # Replay with freshly allocated input tensors for the same padded graph geometry.
+    offsets_b = torch.tensor([0, 1, 4], dtype=torch.int32)
+    raw_b = SimpleNamespace(
+        token_to_req=torch.tensor([0, 1, 1, 1], dtype=torch.int32),
+        logical_positions=torch.tensor([5, 9, 10, 11], dtype=torch.int32),
+        seq_lens=torch.tensor([6, 12], dtype=torch.int32),
+    )
+    main_b = SimpleNamespace(
+        num_actual_tokens=4,
+        max_query_len=3,
+        block_table=block_table,
+        qsa_request_plan=None,
+        qsa_graph_query_offsets=offsets_b,
+    )
+    adapter._prepare_gbsa(layer, main_b, raw_b, full_graph=True, prepared_this_step={})
+    assert main_b.qsa_gbsa_metadata.data_ptr() == captured_ptr
+
+
+def test_model_state_prepare_attn_sets_full_graph_during_capture():
+    source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/model_state.py"
+    module = ast.parse(source.read_text())
+    state = next(
+        node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "AscendQwen4ExpModelState"
+    )
+    method = next(node for node in state.body if isinstance(node, ast.FunctionDef) and node.name == "prepare_attn")
+    wrapper = ast.parse("class _TestState(_Base):\n    pass\n").body[0]
+    assert isinstance(wrapper, ast.ClassDef)
+    wrapper.body = [method]
+
+    seen_scope = []
+    seen_adapter = []
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def fake_scope(*, full_graph: bool):
+        seen_scope.append(full_graph)
+        yield
+
+    class _Base:
+        def prepare_attn(self, *args, **kwargs):
+            return {"meta": True}
+
+    class _Adapter:
+        def prepare_attention_metadata(self, metadata, *, full_graph: bool):
+            seen_adapter.append(full_graph)
+
+    class _Mode:
+        NONE = "none"
+        FULL = "full"
+
+    import sys
+
+    fake_qsa = SimpleNamespace(qsa_metadata_build_scope=fake_scope)
+    sys.modules["vllm_ascend.models.qwen4_exp.qsa"] = fake_qsa
+    try:
+        namespace = {"_Base": _Base, "Any": object, "CUDAGraphMode": _Mode, "__package__": "vllm_ascend.models.qwen4_exp"}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])), str(source), "exec"), namespace)
+        obj = namespace["_TestState"]()
+        obj.qsa_prepared_input_adapter = _Adapter()
+        obj.prepare_attn(object(), _Mode.NONE, for_capture=True)
+        assert seen_scope == [True]
+        assert seen_adapter == [True]
+    finally:
+        sys.modules.pop("vllm_ascend.models.qwen4_exp.qsa", None)
