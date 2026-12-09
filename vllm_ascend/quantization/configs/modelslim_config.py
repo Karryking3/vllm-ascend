@@ -624,6 +624,15 @@ class AscendModelSlimConfig(QuantizationConfig):
                 self.quant_description.get("fa_quant_type", ""),
             )
             self.enable_fa_quant = False
+        if self.enable_fa_quant and any(
+            key.endswith(".self_attn.quant_type") and value == "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL"
+            for key, value in self.quant_description.items()
+        ):
+            logger.warning_once(
+                "[quantization] fa_quant_type=%s is declared alongside QSA INT8 C8; ignoring legacy MLA FAKQuant.",
+                self.quant_description.get("fa_quant_type", ""),
+            )
+            self.enable_fa_quant = False
         if self.enable_c8_quant:
             suffix_map.update(
                 {
@@ -1303,6 +1312,16 @@ class AscendModelSlimConfig(QuantizationConfig):
         if self.hif8_quant_layers and self.enable_fa_quant:
             logger.info_once(
                 "[quantization] fa_quant_type=%s is declared alongside HIF8 layer recipes; ignoring FAKQuant.",
+                fa_quant_type,
+            )
+            self.enable_fa_quant = False
+        if self.enable_fa_quant and any(
+            key.endswith(".self_attn.quant_type") and value == "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL"
+            for key, value in self.quant_description.items()
+        ):
+            logger.info_once(
+                "[quantization] fa_quant_type=%s is declared alongside QSA INT8 C8 recipes; "
+                "ignoring legacy MLA FAKQuant.",
                 fa_quant_type,
             )
             self.enable_fa_quant = False
